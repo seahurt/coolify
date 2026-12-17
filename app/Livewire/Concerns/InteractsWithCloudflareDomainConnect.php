@@ -218,7 +218,8 @@ trait InteractsWithCloudflareDomainConnect
 
     protected function serverDnsAddresses(): ServerDnsAddresses
     {
-        return new ServerDnsAddresses($this->serverIp, $this->serverIpConfigured, ...ServerDnsAddresses::ipsByFamily($this->dnsTargetServer()));
+        // Fresh, so the family addresses match the current server row instead of a relation loaded earlier.
+        return new ServerDnsAddresses($this->serverIp, $this->serverIpConfigured, ...ServerDnsAddresses::ipsByFamily($this->dnsTargetServer()?->fresh()));
     }
 
     protected function defaultDnsHostname(): string

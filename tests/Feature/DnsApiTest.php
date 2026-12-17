@@ -366,9 +366,32 @@ describe('resource dns', function () {
         Http::assertNothingSent();
     });
 
-    test('no record is created when the server has no public address', function () {
-        Http::fake();
+    test('a dns-only record is created through the api for a private server address even when proxied dns is enabled', function () {
+        dnsApiFakeCloudflare();
         $this->server->update(['ip' => '10.0.0.5']);
+        $this->token->update(['metadata' => ['proxied_dns' => true]]);
+        $bearer = dnsApiToken($this->user, $this->team);
+
+        $this->withToken($bearer)->getJson("/api/v1/applications/{$this->application->uuid}/dns")
+            ->assertOk()
+            ->assertJson([
+                'default_address' => '10.0.0.5',
+                'public_addresses' => ['10.0.0.5'],
+            ]);
+
+        $this->withToken($bearer)
+            ->postJson("/api/v1/applications/{$this->application->uuid}/dns", ['hostname' => 'app.example.com'])
+            ->assertCreated()
+            ->assertJson(['record' => ['hostname' => 'app.example.com', 'type' => 'A', 'address' => '10.0.0.5', 'owned' => true]]);
+
+        Http::assertSent(fn (HttpRequest $request): bool => $request->method() === 'POST'
+            && $request['content'] === '10.0.0.5'
+            && $request['proxied'] === false);
+    });
+
+    test('no record is created when the server has no valid ip address', function () {
+        Http::fake();
+        $this->server->update(['ip' => '']);
 
         $this->withToken(dnsApiToken($this->user, $this->team))
             ->postJson("/api/v1/applications/{$this->application->uuid}/dns", ['hostname' => 'app.example.com'])

@@ -50,7 +50,7 @@ class ConfigureDnsRecordJob implements ShouldQueue
             ->whereHas('integrationToken', fn ($query) => $query->where('team_id', $this->teamId))
             ->firstOrFail();
 
-        if (! DnsRecordHints::isPublicAddress($this->content)) {
+        if (filter_var($this->content, FILTER_VALIDATE_IP) === false) {
             $this->finished($zone, false, DnsRecordHints::NO_PUBLIC_ADDRESS_MESSAGE);
 
             return;

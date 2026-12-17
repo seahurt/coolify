@@ -251,9 +251,12 @@ class CloudflareDnsProvider
         }
 
         $uuid = new_public_id();
+        $isProxied = $this->isNonPublicIp($type, $content)
+            ? false
+            : ($proxied ?? $zone->integrationToken->proxiedDnsEnabled());
         $response = $this->client($zone->integrationToken)->post("https://api.cloudflare.com/client/v4/zones/{$zone->provider_zone_id}/dns_records", [
             'type' => $type, 'name' => $hostname, 'content' => $content, 'ttl' => 1,
-            'proxied' => $proxied ?? $zone->integrationToken->proxiedDnsEnabled(),
+            'proxied' => $isProxied,
             'comment' => ManagedDnsRecord::ownershipCommentFor($uuid),
         ]);
         if ($response->status() === 403) {
@@ -349,7 +352,9 @@ class CloudflareDnsProvider
         if ($remote['type'] !== $type) {
             $changes['type'] = $type;
         }
-        if ($proxied) {
+        if ($this->isNonPublicIp($type, $content)) {
+            $changes['proxied'] = false;
+        } elseif ($proxied) {
             $changes['proxied'] = true;
         }
         $response = $this->client($zone->integrationToken)->patch(
@@ -559,6 +564,11 @@ class CloudflareDnsProvider
             'ttl' => isset($remote['ttl']) ? (int) $remote['ttl'] : null,
             'comment' => isset($remote['comment']) && is_string($remote['comment']) ? $remote['comment'] : null,
         ];
+    }
+
+    private function isNonPublicIp(string $type, string $content): bool
+    {
+        return $type !== 'CNAME' && ! DnsRecordHints::isPublicAddress($content);
     }
 
     private function recordType(string $content): string

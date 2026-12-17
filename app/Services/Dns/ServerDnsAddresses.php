@@ -101,8 +101,8 @@ final class ServerDnsAddresses
     }
 
     /**
-     * Addresses that a DNS provider may publish (IPv4 first). Private, reserved, CGNAT, and link-local addresses are
-     * excluded: a public DNS record must not expose them, and the record would not be reachable anyway.
+     * Addresses that a DNS provider may publish (IPv4 first), including private, reserved, CGNAT, and link-local
+     * addresses for intranet deployments.
      *
      * @return array<int, string>
      */
@@ -110,7 +110,7 @@ final class ServerDnsAddresses
     {
         return array_values(array_filter(
             $this->addresses(),
-            fn (?string $address): bool => is_string($address) && DnsRecordHints::isPublicAddress($address),
+            fn (?string $address): bool => is_string($address) && filter_var($address, FILTER_VALIDATE_IP) !== false,
         ));
     }
 

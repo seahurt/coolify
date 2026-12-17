@@ -138,6 +138,31 @@ test('cloudflare records are created proxied only when the credential enables pr
     'enabled' => [['proxied_dns' => true], true],
 ]);
 
+test('cloudflare records with a non-public address are always created dns-only even when the credential enables proxy mode', function (string $address, string $type) {
+    $token = IntegrationToken::factory()->create(['provider' => 'cloudflare', 'token' => 'secret', 'metadata' => ['proxied_dns' => true]]);
+    $zone = DnsProviderZone::factory()->for($token)->create(['provider_zone_id' => 'zone-1', 'name' => 'example.com']);
+
+    Http::fake([
+        'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records?*' => Http::response(['success' => true, 'result' => []]),
+        'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records' => Http::response(['success' => true, 'result' => ['id' => 'record-1']]),
+    ]);
+
+    $record = app(CloudflareDnsProvider::class)->createRecord($zone, 'app.example.com', $address);
+
+    expect($record->type)->toBe($type)->and($record->content)->toBe($address);
+    Http::assertSent(fn ($request) => $request->method() === 'POST'
+        && $request->data()['type'] === $type
+        && $request->data()['content'] === $address
+        && $request->data()['proxied'] === false);
+})->with([
+    'rfc1918 10/8' => ['10.0.0.5', 'A'],
+    'rfc1918 172.16/12' => ['172.16.0.5', 'A'],
+    'rfc1918 192.168/16' => ['192.168.1.5', 'A'],
+    'tailscale cgnat' => ['100.100.1.1', 'A'],
+    'link-local' => ['169.254.1.1', 'A'],
+    'ipv6 unique local' => ['fd00::5', 'AAAA'],
+]);
+
 test('queued dns configuration creates the record and broadcasts completion', function () {
     Event::fake([DnsRecordConfigurationFinished::class]);
     $token = IntegrationToken::factory()->create(['provider' => 'cloudflare', 'token' => 'secret']);
@@ -193,7 +218,34 @@ test('queued dns configuration creates no record for a hostname that another res
     'with team-wide access' => [false, true],
 ]);
 
-test('queued dns configuration refuses a private record address without calling the provider', function (string $address) {
+test('queued dns configuration creates a dns-only record for a private record address', function (string $address) {
+    Event::fake([DnsRecordConfigurationFinished::class]);
+    $token = IntegrationToken::factory()->create(['provider' => 'cloudflare', 'token' => 'secret', 'metadata' => ['proxied_dns' => true]]);
+    $zone = DnsProviderZone::factory()->for($token)->create(['provider_zone_id' => 'zone-1', 'name' => 'example.com']);
+    Http::fake([
+        'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records?*' => Http::response(['success' => true, 'result' => []]),
+        'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records' => Http::response(['success' => true, 'result' => ['id' => 'record-1']]),
+    ]);
+
+    $job = new ConfigureDnsRecordJob(
+        teamId: $token->team_id,
+        zoneId: $zone->id,
+        resourceType: null,
+        resourceId: null,
+        hostname: 'app.example.com',
+        content: $address,
+    );
+    $job->handle(app(CloudflareDnsProvider::class));
+
+    Http::assertSent(fn ($request) => $request->method() === 'POST'
+        && $request->data()['content'] === $address
+        && $request->data()['proxied'] === false);
+    expect(ManagedDnsRecord::query()->where('name', 'app.example.com')->where('content', $address)->exists())->toBeTrue();
+    Event::assertDispatched(DnsRecordConfigurationFinished::class, fn ($event) => $event->successful === true
+        && $event->hostname === 'app.example.com');
+})->with(['10.0.0.5', '100.100.1.1', '127.0.0.1', '169.254.1.1', 'fd00::5']);
+
+test('queued dns configuration refuses an invalid record address without calling the provider', function (string $address) {
     Event::fake([DnsRecordConfigurationFinished::class]);
     $token = IntegrationToken::factory()->create(['provider' => 'cloudflare', 'token' => 'secret']);
     $zone = DnsProviderZone::factory()->for($token)->create(['provider_zone_id' => 'zone-1', 'name' => 'example.com']);
@@ -214,7 +266,7 @@ test('queued dns configuration refuses a private record address without calling 
     Event::assertDispatched(DnsRecordConfigurationFinished::class, fn ($event) => $event->successful === false
         && $event->hostname === 'app.example.com'
         && $event->message === 'The server has no public IP address; add the DNS record manually.');
-})->with(['10.0.0.5', '100.100.1.1', '127.0.0.1', '169.254.1.1', 'fd00::5']);
+})->with(['not-an-ip', '']);
 
 test('missing zone throws from handle without broadcasting completion', function () {
     Event::fake([DnsRecordConfigurationFinished::class]);
@@ -551,7 +603,7 @@ describe('domain DNS configuration after add', function () {
         Queue::assertNotPushed(CheckDomainDnsJob::class);
     });
 
-    test('private server addresses are never queued as dns records', function (string $address) {
+    test('private server addresses are queued as dns records', function (string $address) {
         $this->server->update(['ip' => $address]);
         $application = Application::factory()->create([
             'uuid' => (string) Str::uuid(),
@@ -569,12 +621,14 @@ describe('domain DNS configuration after add', function () {
             ->set('newDomain', 'https://app.example.com')
             ->call('addDomain')
             ->assertHasNoErrors()
-            ->assertDispatched('warning', 'The server has no public IP address; add the DNS record manually.')
-            ->assertNotDispatched('info')
+            ->assertDispatched('info', 'Adding DNS record for app.example.com.')
+            ->assertNotDispatched('warning')
             ->assertSet('showDnsProviderModal', false);
 
         expect(explode(',', (string) $application->fresh()->fqdn))->toContain('https://app.example.com');
-        Queue::assertNotPushed(ConfigureDnsRecordJob::class);
+        Queue::assertPushed(ConfigureDnsRecordJob::class, 2);
+        Queue::assertPushed(ConfigureDnsRecordJob::class, fn (ConfigureDnsRecordJob $job): bool => $job->hostname === 'app.example.com'
+            && $job->content === $address);
     })->with([
         'rfc1918 10/8' => '10.0.0.5',
         'rfc1918 172.16/12' => '172.16.0.5',
@@ -588,7 +642,7 @@ describe('domain DNS configuration after add', function () {
         'ipv6 loopback' => '::1',
     ]);
 
-    test('service domains never queue a dns record for a private server address', function () {
+    test('service domains queue a dns record for a private server address', function () {
         $this->server->update(['ip' => '100.100.1.1']);
         $service = Service::factory()->create([
             'server_id' => $this->server->id,
@@ -611,10 +665,13 @@ describe('domain DNS configuration after add', function () {
             ->set('newDomain', 'https://web.example.com')
             ->call('addDomain')
             ->assertHasNoErrors()
-            ->assertDispatched('warning', 'The server has no public IP address; add the DNS record manually.')
+            ->assertDispatched('info', 'Adding DNS record for web.example.com.')
+            ->assertNotDispatched('warning')
             ->assertSet('showDnsProviderModal', false);
 
-        Queue::assertNotPushed(ConfigureDnsRecordJob::class);
+        Queue::assertPushed(ConfigureDnsRecordJob::class, 1);
+        Queue::assertPushed(ConfigureDnsRecordJob::class, fn (ConfigureDnsRecordJob $job): bool => $job->hostname === 'web.example.com'
+            && $job->content === '100.100.1.1');
     });
 });
 
@@ -740,6 +797,33 @@ test('replaceRecord updates the cloudflare record when the conflict still matche
         && $request->data() === ['content' => '203.0.113.10']);
 });
 
+test('replaceRecord sets proxied false when replacing with a non-public address', function (string $address, array $expectedPayload) {
+    $token = IntegrationToken::factory()->create(['provider' => 'cloudflare', 'token' => 'secret', 'metadata' => ['proxied_dns' => true]]);
+    $zone = DnsProviderZone::factory()->for($token)->create(['provider_zone_id' => 'zone-1', 'name' => 'example.com']);
+
+    Http::fake([
+        'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records/record-1' => Http::response([
+            'success' => true, 'result' => ['id' => 'record-1'],
+        ]),
+        'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records?*' => Http::response([
+            'success' => true,
+            'result' => [['id' => 'record-1', 'type' => 'A', 'name' => 'app.example.com', 'content' => '198.51.100.50', 'proxied' => true]],
+        ]),
+    ]);
+
+    $record = app(CloudflareDnsProvider::class)->replaceRecord(
+        $zone, 'record-1', 'app.example.com', $address, expectedCurrent: '198.51.100.50', proxied: true,
+    );
+
+    expect($record->provider_record_id)->toBe('record-1')->and($record->content)->toBe($address);
+    Http::assertSent(fn ($request) => $request->method() === 'PATCH'
+        && str_ends_with($request->url(), '/dns_records/record-1')
+        && $request->data() === $expectedPayload);
+})->with([
+    'private ipv4' => ['10.0.0.5', ['content' => '10.0.0.5', 'proxied' => false]],
+    'ipv6 unique local' => ['fd00::5', ['content' => 'fd00::5', 'type' => 'AAAA', 'proxied' => false]],
+]);
+
 test('replaceRecord rejects a stale or tampered conflict without updating dns', function (string $recordId, string $current) {
     $token = IntegrationToken::factory()->create(['provider' => 'cloudflare', 'token' => 'secret']);
     $zone = DnsProviderZone::factory()->for($token)->create(['provider_zone_id' => 'zone-1', 'name' => 'example.com']);
@@ -830,16 +914,23 @@ test('dns records point only at an address of the resource server in a zone of t
     'hostname outside the zone' => ['www.other.org', null],
 ]);
 
-test('a dns record is never created for a private server address', function (string $address, ?string $content) {
+test('a dns record is created dns-only for a private server address even when proxied dns is enabled', function (string $address, ?string $content) {
     ['application' => $application, 'zone' => $zone] = prepareManagedDnsApplication();
+    $zone->integrationToken->update(['metadata' => ['proxied_dns' => true]]);
     Server::query()->whereKey($application->destination->server_id)->update(['ip' => $address]);
-    Http::fake();
+    Http::fake([
+        'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records?*' => Http::response(['success' => true, 'result' => []]),
+        'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records' => Http::response(['success' => true, 'result' => ['id' => 'record-1']]),
+    ]);
 
     Livewire::test(Domains::class, ['application' => $application->fresh()])
         ->call('createManagedDnsRecord', 'app.example.com', $zone->id, $content)
-        ->assertDispatched('error', 'The server has no public IP address; add the DNS record manually.');
-    Http::assertNothingSent();
-    expect(ManagedDnsRecord::query()->exists())->toBeFalse();
+        ->assertDispatched('success', 'DNS record created for app.example.com.');
+
+    Http::assertSent(fn ($request) => $request->method() === 'POST'
+        && $request->data()['content'] === $address
+        && $request->data()['proxied'] === false);
+    expect(ManagedDnsRecord::query()->where('name', 'app.example.com')->where('content', $address)->exists())->toBeTrue();
 })->with([
     'private ipv4' => ['10.0.0.5', null],
     'private ipv4 requested explicitly' => ['10.0.0.5', '10.0.0.5'],
@@ -847,7 +938,31 @@ test('a dns record is never created for a private server address', function (str
     'ipv6 unique local' => ['fd00::5', 'fd00::5'],
 ]);
 
-test('replacing a conflicting dns record is refused once the server has no public address', function () {
+test('replacing a conflicting dns record for a private server address sets proxied false', function () {
+    ['application' => $application, 'zone' => $zone] = prepareManagedDnsApplication();
+    $zone->integrationToken->update(['metadata' => ['proxied_dns' => true]]);
+    Server::query()->whereKey($application->destination->server_id)->update(['ip' => '192.168.1.5']);
+    Http::fake([
+        'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records/record-1' => Http::response([
+            'success' => true, 'result' => ['id' => 'record-1'],
+        ]),
+        'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records?*' => Http::response([
+            'success' => true,
+            'result' => [['id' => 'record-1', 'type' => 'A', 'name' => 'app.example.com', 'content' => '198.51.100.50', 'proxied' => true]],
+        ]),
+    ]);
+
+    Livewire::test(Domains::class, ['application' => $application->fresh()])
+        ->call('createManagedDnsRecord', 'app.example.com', $zone->id)
+        ->call('replaceManagedDnsRecord', 'app.example.com', $zone->id)
+        ->assertDispatched('success', 'DNS record replaced for app.example.com.');
+
+    Http::assertSent(fn ($request) => $request->method() === 'PATCH'
+        && str_ends_with($request->url(), '/dns_records/record-1')
+        && $request->data() === ['content' => '192.168.1.5', 'proxied' => false]);
+});
+
+test('replacing a conflicting dns record is refused once the server has no valid ip address', function () {
     ['application' => $application, 'zone' => $zone] = prepareManagedDnsApplication();
     Http::fake([
         'https://api.cloudflare.com/client/v4/zones/zone-1/dns_records?*' => Http::response([
@@ -858,7 +973,7 @@ test('replacing a conflicting dns record is refused once the server has no publi
     $component = Livewire::test(Domains::class, ['application' => $application->fresh()])
         ->call('createManagedDnsRecord', 'app.example.com', $zone->id);
 
-    Server::query()->whereKey($application->destination->server_id)->update(['ip' => '192.168.1.5']);
+    Server::query()->whereKey($application->destination->server_id)->update(['ip' => '']);
     $component->call('refreshDomains')
         ->call('replaceManagedDnsRecord', 'app.example.com', $zone->id)
         ->assertDispatched('error', 'The server has no public IP address; add the DNS record manually.');

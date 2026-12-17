@@ -75,6 +75,31 @@ it('still validates DNS against the server IP when no public IP is set', functio
         ->and($result['https://app.example.com']['status'])->toBe('failed');
 });
 
+it('validates DNS as ok when a domain resolves to the private IP of a server', function () {
+    fakeDnsAnswer('10.0.0.5');
+
+    $expectedIp = serverDnsTargetIp($this->server);
+    $result = CheckDomainDns::run(['https://app.example.com' => 'https://app.example.com'], $this->server, $expectedIp);
+
+    expect($expectedIp)->toBe('10.0.0.5')
+        ->and($result['https://app.example.com']['status'])->toBe('ok')
+        ->and(validateDNSEntry('https://app.example.com', $this->server))->toBeTrue();
+});
+
+it('offers private server and configured public IPs as DNS record content', function () {
+    $addresses = ServerDnsAddresses::forServer($this->server->fresh());
+
+    expect($addresses->publicAddresses())->toBe(['10.0.0.5'])
+        ->and($addresses->recordContent())->toBe('10.0.0.5');
+
+    $this->server->settings->update(['public_ipv4' => '192.168.10.20', 'public_ipv6' => 'fd00::10']);
+    $configuredAddresses = ServerDnsAddresses::forServer($this->server->fresh());
+
+    expect($configuredAddresses->publicAddresses())->toBe(['192.168.10.20', 'fd00::10'])
+        ->and($configuredAddresses->recordContent())->toBe('192.168.10.20')
+        ->and($configuredAddresses->recordContent('fd00::10'))->toBe('fd00::10');
+});
+
 it('offers the public IPs of the server as DNS record content instead of its private IP', function () {
     $this->server->settings->update(['public_ipv4' => '95.217.1.10', 'public_ipv6' => '2A01:04F8::0010']);
 

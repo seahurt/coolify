@@ -850,7 +850,7 @@ it('opens cloudflare domain connect with the public server ip', function () {
         ->toContain('203.0.113.10');
 });
 
-it('does not start cloudflare domain connect for a server without a public ip', function () {
+it('opens cloudflare domain connect with a private server ip', function () {
     enableCloudflareDomainConnectForTest();
     $this->server->update(['ip' => '10.221.1.11']);
     $this->application->update(['fqdn' => 'https://app.example.com']);
@@ -858,10 +858,27 @@ it('does not start cloudflare domain connect for a server without a public ip', 
     $component = Livewire::test(Domains::class, ['application' => $this->application->fresh()])
         ->assertSet('serverIp', '10.221.1.11')
         ->call('openCloudflareAutoconfigureModal')
+        ->assertSet('showCloudflareAutoconfigureModal', true)
+        ->call('applyCloudflareAutoconfigure')
+        ->assertNotDispatched('error');
+
+    expect(collect($component->effects['xjs'] ?? [])->pluck('expression')->implode("\n"))
+        ->toContain('dash.cloudflare.com')
+        ->toContain('10.221.1.11');
+});
+
+it('does not start cloudflare domain connect for a server without a valid ip', function () {
+    enableCloudflareDomainConnectForTest();
+    $this->server->update(['ip' => '']);
+    $this->application->update(['fqdn' => 'https://app.example.com']);
+
+    $component = Livewire::test(Domains::class, ['application' => $this->application->fresh()])
+        ->assertSet('serverIp', null)
+        ->call('openCloudflareAutoconfigureModal')
         ->assertDispatched('error', DnsRecordHints::NO_PUBLIC_ADDRESS_MESSAGE)
         ->assertSet('showCloudflareAutoconfigureModal', false)
         ->call('applyCloudflareAutoconfigure')
-        ->assertDispatched('error', DnsRecordHints::NO_PUBLIC_ADDRESS_MESSAGE)
+        ->assertDispatched('error')
         ->assertSet('showCloudflareAutoconfigureModal', false);
 
     expect($component->effects['xjs'] ?? [])->toBeEmpty();
@@ -3583,8 +3600,23 @@ it('restarts a preview dns check when the domain already has a completed result'
     Queue::assertPushed(CheckDomainDnsJob::class);
 });
 
-it('shows a manual dns note instead of create buttons when the server has no public ip', function (string $address) {
+it('offers dns provider record creation for private server ips', function (string $address) {
     $this->server->update(['ip' => $address]);
+    Http::fake();
+
+    $component = openDnsProviderModalWithZone($this->team, $this->application)
+        ->assertSet('showDnsProviderModal', true)
+        ->call('openManualDnsRecords');
+
+    expect($component->html())
+        ->toContain('Create DNS record')
+        ->toContain('Add with Cloudflare')
+        ->not->toContain('The server has no public IP address; add the DNS record manually.');
+    Http::assertNothingSent();
+})->with(['10.0.0.5', '100.100.1.1', 'fd00::5']);
+
+it('shows a manual dns note instead of create buttons when the server has no valid ip', function () {
+    $this->server->update(['ip' => '']);
     Http::fake();
 
     $component = openDnsProviderModalWithZone($this->team, $this->application)
@@ -3596,7 +3628,7 @@ it('shows a manual dns note instead of create buttons when the server has no pub
         ->not->toContain('Create DNS record')
         ->not->toContain('Add with Cloudflare');
     Http::assertNothingSent();
-})->with(['10.0.0.5', '100.100.1.1', 'fd00::5']);
+});
 
 it('offers dns provider record creation for a public server ip', function () {
     $component = openDnsProviderModalWithZone($this->team, $this->application)->call('openManualDnsRecords');
